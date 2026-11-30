@@ -53,8 +53,7 @@ from collections.abc import Mapping
 import numpy as np
 import xarray as xr
 
-from ._grids import Grid, describe, locate, nesting
-from .aggregation import upsample as _interp_upsample
+from ._grids import describe, locate, nesting
 
 __all__ = ["harmonize_features"]
 
@@ -385,12 +384,14 @@ def harmonize_features(
             label = f"{method} /{factors[0]}x{factors[1]}"
         elif kind == "up" and upsample != "nearest":
             # interp needs the source's own coordinates, so this one path does not
-            # go through the gather. aggregation.upsample already handles the band
-            # of edge NaNs that interpolation leaves behind.
-            result = _interp_upsample(
-                da, xr.Dataset(coords={y_dim: ref_y, x_dim: ref_x}),
-                x_dim, y_dim, method="linear",
-            )
+            # go through the gather for its values. It does for what interp leaves
+            # NaN: the half pixel along the band's edge and beside a gap, which
+            # takes its own source pixel's value. A gap itself, and anything past
+            # the band's footprint, has none to take and stays NaN -- as with
+            # ``nearest``, and unlike an unbounded edge fill, which would paint
+            # over cloud holes and extrapolate across the reference.
+            result = da.interp({y_dim: ref_y, x_dim: ref_x}, method="linear")
+            result = result.fillna(_gather_onto(da, src, ref_y, ref_x, x_dim, y_dim))
             label = f"linear x{factors[0]}x{factors[1]}"
         else:
             result = _gather_onto(da, src, ref_y, ref_x, x_dim, y_dim)

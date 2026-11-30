@@ -27,6 +27,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 import numpy as np
+import xarray as xr
 
 from .aggregation import (
     coarsen_mean_std,
@@ -36,6 +37,11 @@ from .aggregation import (
 )
 
 __all__ = ["GridMap", "RegularGridMap", "WindowBasis", "SeparableWindowBasis"]
+
+#: How far a coarse coordinate may be from its block's centre, in fine pixels.
+#: Wide enough for float32 coordinates, far below the half pixel and more that
+#: another convention or a shifted grid is off by.
+COORD_TOLERANCE = 0.1
 
 
 class WindowBasis(ABC):
@@ -152,7 +158,7 @@ class RegularGridMap(GridMap):
     """
 
     def __init__(self, factor, coarse_shape, coarse_coords, x_dim="x", y_dim="y",
-                 boundary="exact", fine_shape=None):
+                 boundary="exact", fine_shape=None, centres=None):
         self.factor = int(factor)
         self.coarse_shape = tuple(coarse_shape)
         self._coarse_coords = coarse_coords
@@ -164,21 +170,52 @@ class RegularGridMap(GridMap):
         self.fine_shape = tuple(fine_shape) if fine_shape is not None else tuple(
             n * self.factor for n in self.coarse_shape
         )
+        # Where the blocks' centres are on the fine grid's axes, for a coarse
+        # field that comes without coordinates (see `upsample`).
+        self._centres = centres or {}
 
     @classmethod
     def from_grids(cls, fine, target, x_dim="x", y_dim="y", boundary="exact"):
+        """The map between ``fine`` and a co-registered ``target``.
+
+        The factor comes from the shapes, so the target's coordinates are checked
+        against it: they have to be the centres of the blocks of ``fine`` they
+        stand for. Coordinates in another convention (a cell's corner, say) or
+        of a grid that is shifted would otherwise be taken at their word by the
+        interpolation back to the fine grid, which then puts every value half a
+        cell from where it was aggregated. A grid without coordinates is taken
+        by position, on both sides.
+        """
         factor = infer_factor(fine, target, x_dim, y_dim, boundary)
-        coarse_coords = {
-            dim: target[dim].values
-            for dim in (y_dim, x_dim)
-            if dim in target.coords
-        }
+        coarse_coords, centres = {}, {}
+        for dim in (y_dim, x_dim):
+            n = target.sizes[dim]
+            numeric = dim in fine.coords and fine[dim].dtype.kind in "iuf"
+            along = (np.asarray(fine[dim].values, dtype=float) if numeric
+                     else np.arange(fine.sizes[dim], dtype=float))
+            centres[dim] = along[: n * factor].reshape(n, factor).mean(axis=1)
+            if dim not in target.coords:
+                continue
+            coarse_coords[dim] = target[dim].values
+            if not numeric or target[dim].dtype.kind not in "iuf":
+                continue
+            fine_step = abs(along[-1] - along[0]) / max(along.size - 1, 1)
+            off = np.abs(np.asarray(coarse_coords[dim], dtype=float) - centres[dim]).max()
+            if off > COORD_TOLERANCE * fine_step:
+                raise ValueError(
+                    f"The target's {dim!r} coordinates are not the centres of the "
+                    f"{factor} x {factor} blocks of the fine grid they are paired with: "
+                    f"they are up to {off / fine_step:.3g} fine pixels off. Give the "
+                    "coordinates of the cell centres, on a grid that lines up with the "
+                    "fine one, or drop them to pair the grids by position."
+                )
         return cls(
             factor=factor,
             coarse_shape=(target.sizes[y_dim], target.sizes[x_dim]),
             coarse_coords=coarse_coords,
             x_dim=x_dim, y_dim=y_dim, boundary=boundary,
             fine_shape=(fine.sizes[y_dim], fine.sizes[x_dim]),
+            centres=centres,
         )
 
     @property
@@ -240,6 +277,26 @@ class RegularGridMap(GridMap):
         return self._match_coarse_coords(coarse)
 
     def upsample(self, coarse, like, method="linear"):
+        dims = (self.y_dim, self.x_dim)
+        whole = tuple(like.sizes[d] for d in dims) == self.fine_shape
+        if method == "nearest" and whole:
+            # A fine pixel takes its own block's value, by position: the
+            # aggregation's partition whatever the coordinates say. The edge a
+            # "trim" boundary leaves outside the blocks takes the last block's.
+            index = {
+                d: xr.DataArray(np.minimum(np.arange(size) // self.factor, n - 1), dims=d)
+                for d, size, n in zip(dims, self.fine_shape, self.coarse_shape)
+            }
+            out = coarse.isel(index).drop_vars([d for d in dims if d in coarse.coords])
+            return out.assign_coords({d: like[d] for d in dims if d in like.coords})
+        # A coarse field without coordinates is placed by the blocks' centres;
+        # xarray would otherwise interpolate between its pixel numbers.
+        placed = {d: c for d, c in self._centres.items() if d not in coarse.coords}
+        if placed and whole:
+            bare = [d for d in dims if d not in like.coords]
+            like = like.assign_coords({d: np.arange(like.sizes[d], dtype=float) for d in bare})
+            out = upsample(coarse.assign_coords(placed), like, self.x_dim, self.y_dim, method=method)
+            return out.drop_vars(bare)
         return upsample(coarse, like, self.x_dim, self.y_dim, method=method)
 
     def build_window_basis(self, n_wy, n_wx, window_size, smooth, fine):

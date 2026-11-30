@@ -156,9 +156,9 @@ class DecisionTreeRegressorWithLinearLeafRegression(tree.DecisionTreeRegressor):
         y = super().predict(X, **predict_opt)
         for leaf_value, params in self.leaf_parameters.items():
             ind = y == leaf_value
-            if X[ind, :].size == 0:
+            if not ind.any():
                 continue
-            pred = params["linear_regression"].predict(X[ind, :])
+            pred = params["linear_regression"].predict(X[ind])
             span = self.linear_regression_extrapolation_ratio * (
                 params["max"] - params["min"]
             )
@@ -180,8 +180,8 @@ class SklearnDMSRegressor(BaseRegressor):
     ----------
     local : bool, default False
         Use the tighter ``max_leaf_nodes`` (10) suited to small local training
-        sets; ``False`` uses the global value (30). Reserved for the future
-        moving-window feature -- the core pipeline fits a single global model.
+        sets; ``False`` uses the global value (30). The moving-window models
+        (``Sharpener(window_size=...)``) are the local ones.
     per_leaf_linear_regression : bool, default True
         Use :class:`DecisionTreeRegressorWithLinearLeafRegression` as the base
         estimator; if ``False`` a plain

@@ -46,7 +46,12 @@ def infer_factor(fine, coarse, x_dim="x", y_dim="y", boundary="exact"):
     boundary : {"exact", "trim"}
         ``"exact"`` requires the fine size to be an exact multiple of the coarse
         size and raises otherwise. ``"trim"`` allows a remainder (the leftover
-        fine edge pixels are dropped later by :func:`coarsen_mean_std`).
+        fine edge pixels are dropped later by :func:`coarsen_mean_std`). With a
+        remainder the sizes alone no longer give the factor -- 110 fine pixels
+        over 10 coarse ones is a factor of 10 with ten pixels to trim, or 11
+        with none -- so it is taken from the two grids' coordinate steps where
+        both have them. Without coordinates it is ``fine_size // coarse_size``,
+        which is right only while the remainder is smaller than the coarse size.
 
     Returns
     -------
@@ -60,6 +65,8 @@ def infer_factor(fine, coarse, x_dim="x", y_dim="y", boundary="exact"):
         if n_coarse == 0:
             raise ValueError(f"Coarse dimension {dim!r} has size 0.")
         f = n_fine // n_coarse
+        if boundary == "trim":
+            f = _factor_from_steps(fine, coarse, dim, f)
         if f < 1:
             raise ValueError(
                 f"Fine grid is not finer than coarse grid along {dim!r} "
@@ -80,6 +87,41 @@ def infer_factor(fine, coarse, x_dim="x", y_dim="y", boundary="exact"):
             "xr_dms requires a single isotropic integer factor."
         )
     return int(factors[x_dim])
+
+
+def _step(obj, dim):
+    """The spacing of ``obj``'s coordinate along ``dim``, or None if it has none."""
+    if dim not in obj.coords or obj.sizes[dim] < 2:
+        return None
+    values = np.asarray(obj[dim].values)
+    if values.dtype.kind not in "iuf":
+        return None
+    return abs(float(values[-1]) - float(values[0])) / (values.size - 1)
+
+
+def _factor_from_steps(fine, coarse, dim, by_size):
+    """The factor along ``dim`` from the coordinate steps, for ``boundary="trim"``.
+
+    ``by_size`` (``fine_size // coarse_size``) is returned where either grid has
+    no usable coordinate along ``dim``.
+    """
+    fine_step, coarse_step = _step(fine, dim), _step(coarse, dim)
+    if not fine_step or not coarse_step:
+        return by_size
+    ratio = coarse_step / fine_step
+    f = int(round(ratio))
+    if f < 1 or abs(ratio - f) > 1e-3 * f:
+        raise ValueError(
+            f"The coarse step along {dim!r} is {ratio:.6g} fine steps, not a whole "
+            "number of them: the grids are not related by an integer factor."
+        )
+    if f > by_size:
+        raise ValueError(
+            f"The coarse grid is larger than the fine grid along {dim!r}: "
+            f"{coarse.sizes[dim]} cells of {f} fine pixels against {fine.sizes[dim]} "
+            "fine pixels."
+        )
+    return f
 
 
 def coarsen_mean_std(fine, factor, x_dim="x", y_dim="y", boundary="exact"):
@@ -135,6 +177,13 @@ def upsample(coarse, like, x_dim="x", y_dim="y", method="linear"):
     fine rows/columns; these are filled by nearest-edge extension
     (``ffill``/``bfill``), mirroring pyDMS's edge padding.
 
+    A gap in the coarse field (a cloudy cell) is left out of the interpolation
+    rather than spread by it: a fine pixel takes the weighted mean of the valid
+    cell centres around it, with the bilinear weights renormalised, and is NaN
+    only where none of them is valid. So a cell beside a gap keeps its own value
+    up to the gap, whichever way the axes run, and ``method="nearest"`` leaves a
+    gap the gap it was. Without gaps this is the plain interpolation, to the bit.
+
     Parameters
     ----------
     coarse : xarray.DataArray
@@ -142,13 +191,19 @@ def upsample(coarse, like, x_dim="x", y_dim="y", method="linear"):
     like : xarray.DataArray or xarray.Dataset
         Provides the target fine coordinates along ``x_dim``/``y_dim``.
     """
-    up = coarse.interp(
-        {y_dim: like[y_dim], x_dim: like[x_dim]},
-        method=method,
-    )
-    # Fill the thin band of edge NaNs left by interpolation with nearest values.
-    up = up.ffill(x_dim).bfill(x_dim).ffill(y_dim).bfill(y_dim)
-    return up
+    def spread(field):
+        up = field.interp({y_dim: like[y_dim], x_dim: like[x_dim]}, method=method)
+        # Fill the thin band of edge NaNs left by interpolation with nearest values.
+        return up.ffill(x_dim).bfill(x_dim).ffill(y_dim).bfill(y_dim)
+
+    present = coarse.notnull()
+    if bool(present.all()):
+        return spread(coarse)
+    # The edge extension runs on two gap-free fields, so it extends the edge and
+    # nothing else; on the field itself it also ran every gap full from the west.
+    total = spread(coarse.fillna(0.0))
+    weight = spread(present.astype(float))
+    return (total / weight).where(weight > 0)
 
 
 def binomial_smooth(coarse, x_dim="x", y_dim="y"):

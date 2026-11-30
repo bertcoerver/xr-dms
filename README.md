@@ -108,12 +108,13 @@ differences the residual before it hands back a graph. That is a full pass over
 the fine grid per scene, which is fine for one scene and painful for fifty —
 you wait for all of them before you can subset any of them.
 
-`lazy=True` puts the training in the graph as well, so nothing is read until you
-ask:
+`lazy=True` puts the training in the graph as well. With a grid map that is
+itself built lazily, nothing is read until you ask (a lazy swath map cannot
+smooth the residual, hence `smooth_residual=False`):
 
 ```python
 grid_map = SwathGridMap.from_lonlat(lon, lat, fine=optical, lazy=True)
-sharpened = Sharpener(grid_map=grid_map).sharpen(optical, thermal, lazy=True)
+sharpened = Sharpener(grid_map=grid_map, smooth_residual=False).sharpen(optical, thermal, lazy=True)
 ```
 
 Build one of those per overpass, `xr.concat` them on a time axis, and

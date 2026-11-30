@@ -115,7 +115,10 @@ def _block_stats(values, labels, n_coarse):
     for b in range(n_bands):
         v = values[b].ravel()
         w = keep & np.isfinite(v)
-        vv = np.where(w, v, 0.0)
+        # In float64 before it is squared: a float32 square of a value near
+        # 2000 keeps three decimals, and the variance is what is left of two
+        # such sums -- a constant field came out with a std of 0.2.
+        vv = np.where(w, v, 0.0).astype(float, copy=False)
         out[b, :, 0] = np.bincount(lab, weights=w.astype(float), minlength=n_coarse + 1)[:n_coarse]
         out[b, :, 1] = np.bincount(lab, weights=vv, minlength=n_coarse + 1)[:n_coarse]
         out[b, :, 2] = np.bincount(lab, weights=vv * vv, minlength=n_coarse + 1)[:n_coarse]
@@ -123,27 +126,52 @@ def _block_stats(values, labels, n_coarse):
 
 
 def _block_stats_boxed(values, labels, n_coarse):
-    """:func:`_block_stats` with two leading length-1 block axes.
+    """One block's :func:`_block_stats`, for the cells it touches only.
 
-    ``blockwise`` needs every output index to name a real axis, so the per-block
-    histogram is boxed as ``(1, 1, n_bands, n_coarse, 3)`` and the two block axes
-    are summed away afterwards.
+    A fine block lies under a few of the swath's cells, so its sums are returned
+    as ``(cells, stats)`` with ``stats`` shaped ``(n_bands, cells.size, 3)``,
+    boxed in an object array with one length-1 axis per block axis, as
+    ``blockwise`` wants. Over every cell of the swath they were larger than the
+    block they came from (42 MB for 11 bands and a 400 x 400 window), and the
+    sum over blocks held some twenty of them a thread.
     """
-    return _block_stats(values, labels, n_coarse)[None, None]
+    cells = np.flatnonzero(np.bincount(labels[labels >= 0], minlength=n_coarse))
+    local = np.full(n_coarse + 1, -1, dtype=np.int64)
+    local[cells] = np.arange(cells.size)
+    box = np.empty((1, 1, 1), dtype=object)
+    box[0, 0, 0] = (cells, _block_stats(values, local[labels], cells.size))   # -1 reads the sentinel
+    return box
+
+
+def _sum_block_stats(boxes, band_chunks, n_coarse):
+    """The blocks' ``(cells, stats)`` summed onto every cell: ``(n_bands, n_coarse, 3)``.
+
+    ``boxes`` is the nested list ``[y][x][band chunk]`` that ``blockwise`` hands
+    over for contracted indices.
+    """
+    starts = np.concatenate([[0], np.cumsum(band_chunks)])
+    out = np.zeros((int(starts[-1]), n_coarse, 3), dtype=float)
+    for row in boxes:
+        for column in row:
+            for c, box in enumerate(column):
+                cells, stats = box[0, 0, 0]
+                out[starts[c]:starts[c + 1], cells] += stats
+    return out
 
 
 def _accumulate(values, labels, n_coarse):
     """``(count, sum, sumsq)`` over the whole fine grid, streaming if dask-backed.
 
-    Each dask block contributes a small ``(n_bands, n_coarse, 3)`` histogram which
-    are summed, so peak memory stays per-block rather than whole-array. The result
-    is *lazy* when ``values`` is dask-backed -- it is a scene-global reduction, but
-    a small one, and leaving it in the graph is what lets the caller defer the fit.
+    Each dask block contributes the sums of the cells it touches, and one task
+    adds them up, so peak memory stays per-block rather than whole-array. The
+    result is *lazy* when ``values`` is dask-backed -- it is a scene-global
+    reduction, but a small one, and leaving it in the graph is what lets the
+    caller defer the fit.
 
     ``labels`` may itself be dask-backed (a lazily built :class:`SwathGridMap`); it
     is rechunked onto the fine array's spatial blocks either way, so the pairing is
     dask's problem rather than a hand-rolled offset loop. That also keeps the whole
-    reduction in one ``Blockwise`` layer instead of one ``MaterializedLayer`` per
+    reduction in two ``Blockwise`` layers instead of one ``MaterializedLayer`` per
     block, which is what makes graph optimisation stable.
     """
     if not hasattr(values, "dask"):
@@ -158,15 +186,21 @@ def _accumulate(values, labels, n_coarse):
     lab = lab.rechunk(spatial)
 
     boxed = dsa.blockwise(
-        _block_stats_boxed, "yxbnk",
+        _block_stats_boxed, "yxb",
         values, "byx",
         lab, "yx",
         n_coarse=n_coarse,
-        new_axes={"n": n_coarse, "k": 3},
-        adjust_chunks={"y": 1, "x": 1},
+        adjust_chunks={"y": 1, "x": 1, "b": 1},
+        dtype=object,
+    )
+    return dsa.blockwise(
+        _sum_block_stats, "Bnk",
+        boxed, "yxb",
+        band_chunks=values.chunks[0], n_coarse=n_coarse,
+        new_axes={"B": values.shape[0], "n": n_coarse, "k": 3},
+        concatenate=False,
         dtype=float,
     )
-    return boxed.sum(axis=(0, 1))
 
 
 def _gather_block(lab, vals):
@@ -231,9 +265,25 @@ def one_block(x):
 
 
 def _cell_stats(labels, n_coarse):
-    """``(cell_size, coverage)`` from a label array: fine pixels per coarse cell."""
+    """``(cell_size, coverage)`` from a label array: fine pixels per coarse cell.
+
+    ``cell_size`` is what ``min_fine_fraction`` is a fraction of, so it has to be
+    the size of the whole cell. A cell the edge of the fine grid cuts through
+    holds only the pixels on this side of it, and against that count half a cell
+    was always fully covered: it takes the median size of the cells the edge
+    leaves alone instead, when that is larger. Within one scene's window the
+    footprint varies by a few percent, which is nothing beside a cell cut in
+    half.
+    """
     flat = labels.ravel()
     cell_size = np.bincount(flat[flat >= 0], minlength=n_coarse)[:n_coarse].astype(float)
+    if labels.ndim == 2 and labels.size:
+        rim = np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]])
+        cut = np.zeros(n_coarse, dtype=bool)
+        cut[rim[rim >= 0]] = True
+        whole = ~cut & (cell_size > 0)
+        if whole.any():
+            cell_size[cut] = np.maximum(cell_size[cut], np.median(cell_size[whole]))
     return cell_size, float((labels >= 0).mean())
 
 
@@ -363,7 +413,10 @@ class SwathGridMap(GridMap):
         min_fine_fraction : float, default 0.0
             Discard a coarse cell whose valid (non-NaN) fine pixels fall below this
             fraction of the cell's size. Use it to drop thermal pixels that are
-            mostly cloud on the optical side.
+            mostly cloud on the optical side, or mostly off the fine grid: a
+            cell the grid's edge cuts through is measured against a whole cell
+            (see :func:`_cell_stats`), so at 0.5 the cells hanging more than
+            half off the edge go, and the fine pixels under them stay empty.
         min_fine_pixels : int, default 1
             Discard a coarse cell backed by fewer than this many valid fine pixels.
         lazy : bool, default False
@@ -664,7 +717,11 @@ class SwathWindowBasis(WindowBasis):
                 from scipy.spatial import Delaunay, cKDTree
 
                 try:
-                    self._tri = Delaunay(centers[good])
+                    # Under the lock, and the transform with it: scipy works it
+                    # out on first use, which would otherwise be inside weights().
+                    with _QHULL_LOCK:
+                        self._tri = Delaunay(centers[good])
+                        self._tri.transform
                     self._tree = cKDTree(centers[good])
                 except Exception:  # noqa: BLE001 - degenerate (collinear) centres
                     self._tri = None
@@ -695,7 +752,8 @@ class SwathWindowBasis(WindowBasis):
             return idx.reshape(3, ny, nx), w.reshape(3, ny, nx)
 
         if self._tri is not None:
-            simplex = self._tri.find_simplex(q)
+            with _QHULL_LOCK:
+                simplex = self._tri.find_simplex(q)
             inside = simplex >= 0
             if inside.any():
                 s = simplex[inside]

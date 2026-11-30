@@ -20,6 +20,7 @@ model can later be applied across neighbouring tiles that blend into each other.
 from __future__ import annotations
 
 import copy
+import hashlib
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -34,6 +35,11 @@ from .aggregation import (
 from .geo import one_block
 from .gridmap import RegularGridMap
 from .regressors import BaseRegressor, SklearnDMSRegressor
+
+#: The most one training sample may weigh against another (see
+#: :meth:`Sharpener._fit_region`): the CV below which a cell is no more
+#: homogeneous for the purpose, as a share of the homogeneity threshold.
+MAX_WEIGHT_RATIO = 100.0
 
 __all__ = ["Sharpener", "SceneState", "to_radiance", "from_radiance"]
 
@@ -82,9 +88,14 @@ def _seed_from(*arrays):
     different bootstraps -- it is repeatability that is wanted here, not a
     single shared seed across a whole time series.
     """
-    from dask.base import tokenize
-
-    return int(tokenize(*arrays)[:8], 16)
+    # Hashed here rather than by dask's tokenize: what that writes for an array
+    # is dask's to change, and the seed decides the values of every fit.
+    digest = hashlib.blake2b(digest_size=4)
+    for array in arrays:
+        array = np.ascontiguousarray(array)
+        digest.update(str((array.dtype.str, array.shape)).encode())
+        digest.update(array.data)
+    return int.from_bytes(digest.digest(), "big")
 
 
 def _is_delayed(obj):
@@ -305,6 +316,16 @@ class Sharpener:
         else:
             raise TypeError("features must be an xarray DataArray or Dataset.")
 
+        # Bands are told apart by name, as text: the fitted order is kept as
+        # strings and selected by them again at predict. Integer labels (a
+        # raster's 1, 2, 3) or none at all would fit and then not be found.
+        labels = (
+            da[self.band_dim].values if self.band_dim in da.coords
+            else np.arange(da.sizes[self.band_dim])
+        )
+        if not all(isinstance(b, str) for b in labels.tolist()):
+            da = da.assign_coords({self.band_dim: [str(b) for b in labels.tolist()]})
+
         allowed = (self.band_dim, self.y_dim, self.x_dim, *extra_dims)
         extra = [d for d in da.dims if d not in allowed]
         if extra:
@@ -347,7 +368,12 @@ class Sharpener:
         if homogeneous.sum() < min_samples:
             return None
 
-        weights = 1.0 / (cv[homogeneous] + EPS)
+        # Inverse to the CV, but not without bound. A cell of one clear pixel,
+        # or of a filled-in constant, has a CV of exactly 0, and 1 / EPS gave
+        # three such cells 99.9% of a scene's training weight. No sample counts
+        # for more than MAX_WEIGHT_RATIO of the least homogeneous one kept.
+        floor = threshold / MAX_WEIGHT_RATIO
+        weights = 1.0 / (np.maximum(cv[homogeneous], floor) + EPS)
         model = self.regressor.clone(local=local)
         model.fit(X[homogeneous], y[homogeneous], sample_weight=weights)
         return model, float(threshold), int(homogeneous.sum())
@@ -473,19 +499,27 @@ class Sharpener:
         cv_arr = np.asarray(cv.values)
         full = (slice(None), slice(None))
 
-        # -- global model (whole scene) --
-        result = self._fit_region(mean_arr, y_arr, cv_arr, *full, local=False,
-                                   min_samples=1)
-        if result is None:
-            raise ValueError(
-                "No homogeneous training pixels available for the global model."
-            )
-        self.global_model_, self.cv_threshold_, self.n_training_samples_ = result
+        # Seeded from the training data, as fit_delayed and scene_bundle are: the
+        # same scene gives the same model, here as there. A random_state the
+        # caller pinned is kept (see BaseRegressor.seeded).
+        regressor = self.regressor
+        self.regressor = regressor.seeded(_seed_from(mean_arr, y_arr, cv_arr))
+        try:
+            # -- global model (whole scene) --
+            result = self._fit_region(mean_arr, y_arr, cv_arr, *full, local=False,
+                                       min_samples=1)
+            if result is None:
+                raise ValueError(
+                    "No homogeneous training pixels available for the global model."
+                )
+            self.global_model_, self.cv_threshold_, self.n_training_samples_ = result
 
-        # -- local (moving-window) models --
-        self.local_models_ = None
-        if self.window_size > 0:
-            self._train_local_models(mean_arr, y_arr, cv_arr, fine)
+            # -- local (moving-window) models --
+            self.local_models_ = None
+            if self.window_size > 0:
+                self._train_local_models(mean_arr, y_arr, cv_arr, fine)
+        finally:
+            self.regressor = regressor
 
         self.fitted_ = True
         return self
@@ -619,9 +653,13 @@ class Sharpener:
                         continue
                     mask = (idx_2d == win) & (w_2d > 0)
                     if win not in pred_cache:
+                        # Only where this window carries weight, in any slot: a
+                        # pixel blends a few windows, so predicting the whole
+                        # block for each one is most of the work thrown away.
+                        support = valid & ((widx == win) & (wgt > 0)).any(axis=0).ravel()
                         pred = np.full(feat.shape[0], np.nan, dtype=float)
-                        if valid.any():
-                            pred[valid] = model.predict(feat[valid])
+                        if support.any():
+                            pred[support] = model.predict(feat[support])
                         pred_cache[win] = pred.reshape(nyb, nxb)
                     pred2d = pred_cache[win]
                     use = mask & np.isfinite(pred2d)
@@ -694,6 +732,7 @@ class Sharpener:
         """
         if self.grid_map_ is None:
             raise RuntimeError("residual_correct called before fit.")
+        self._check_residual_supported()
 
         target = self.grid_map_.prepare_target(target)
         cy, cx = self.grid_map_.coarse_dims
@@ -704,9 +743,11 @@ class Sharpener:
             obs = to_radiance(target) if self.disaggregating_temperature else target
             guess_coarse = self.grid_map_.aggregate_mean(guess)
             residual_coarse = obs - guess_coarse
-            # An eagerly built grid map has already read the fine grid to get
-            # here, so materialising costs nothing and keeps the graph small. A
-            # lazy one must stay in the graph -- that is the whole point.
+            # Materialised here unless the grid map is a lazy one, which keeps
+            # the graph small. Mind what that means on dask input: the first
+            # guess is computed for the whole scene now, at build time, and
+            # again when the result is. Only a lazy grid map (a swath's) keeps
+            # the residual in the graph -- that is the whole point of one.
             if not self.grid_map_.lazy:
                 residual_coarse = residual_coarse.compute()
         if self.smooth_residual:
@@ -721,6 +762,14 @@ class Sharpener:
         residual_fine = self.grid_map_.upsample(
             residual_coarse, first_guess, method=method
         )
+        if self.smooth_residual:
+            # The interpolation reaches into the cells that have no observation;
+            # a correction there is an invented one. Kept to the footprint the
+            # block-constant path has, as scene_bundle's is.
+            observed = self.grid_map_.upsample(
+                residual_coarse, first_guess, method="nearest"
+            )
+            residual_fine = residual_fine.where(observed.notnull())
 
         corrected = guess + residual_fine
         if self.disaggregating_temperature:
@@ -762,9 +811,19 @@ class Sharpener:
         """
         if self.grid_map_ is None:
             self._setup_grid_map(self._as_features(features), target)
+        self._check_residual_supported()
         guess = self.predict(features, state=state)
         residual = None if _is_delayed(state) else state.residual_coarse
         return self.residual_correct(guess, target, residual_coarse=residual)
+
+    def _check_residual_supported(self):
+        """Raise now, not after the first guess, for a correction that cannot be made."""
+        if self.smooth_residual and self.grid_map_.lazy:
+            raise NotImplementedError(
+                "smooth_residual=True interpolates the coarse residual between the "
+                "swath centres, which a lazily built grid map does not hold. Pass "
+                "smooth_residual=False, or build the grid map with lazy=False."
+            )
 
     def scene_state(self, features, target):
         """A ``Delayed`` :class:`SceneState` carrying the coarse residual too.
@@ -784,11 +843,17 @@ class Sharpener:
         obs = to_radiance(prepared) if self.disaggregating_temperature else prepared
         residual = obs - self.grid_map_.aggregate_mean(guess_r)
 
+        coords = {k: v for k, v in residual.coords.items() if not hasattr(v.data, "dask")}
+
         @dask.delayed(pure=True)
         def _attach(st, resid):
+            resid = xr.DataArray(resid, dims=residual.dims, coords=coords, name=residual.name)
             return replace(st, residual_coarse=resid)
 
-        return _attach(state, residual)
+        # The block, not the DataArray: dask wraps a lazy DataArray in a layer
+        # with a fresh name each time, and the graph's keys would change from
+        # one build to the next.
+        return _attach(state, one_block(residual.data))
 
     def _smoothed_residual_fine(self, residual_coarse, labels, like):
         """The coarse residual smoothed, interpolated and put on the fine grid.
@@ -996,8 +1061,11 @@ class Sharpener:
         sharpened fine-resolution :class:`xarray.DataArray`.
 
         ``lazy=True`` defers the training as well, via :meth:`fit_delayed` and
-        :meth:`apply`, so the call touches no pixel at all and a scene that
-        cannot be fitted comes back all-NaN instead of raising. It needs
+        :meth:`apply`, and a scene that cannot be fitted comes back all-NaN
+        instead of raising. With a lazily built grid map (a swath's, with
+        ``smooth_residual=False``) the call touches no pixel at all; with any
+        other the coarse residual is still computed here, which on dask input
+        is the fit and a first guess of the whole scene. It needs
         ``window_size == 0``, and leaves ``self`` unfitted -- the model lives in
         the returned graph, not on the sharpener.
         """

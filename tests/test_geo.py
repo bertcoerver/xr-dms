@@ -17,8 +17,12 @@ def test_labels_partition_the_fine_grid(swath_scene):
     assert labels.shape == (300, 300)
     assert gm.coverage == pytest.approx(1.0), "the swath should blanket the AOI"
     assert labels.max() < np.prod(gm.coarse_shape)
-    # Every fine pixel has exactly one parent, so the cell sizes must add up.
-    assert gm._cell_size.sum() == (labels >= 0).sum()
+    # Every fine pixel has exactly one parent, so the pixels counted per cell add
+    # up. The cell sizes add up to more: a cell the grid's edge cuts through has
+    # the size of a whole one (see test_regressions).
+    counts = np.bincount(labels[labels >= 0], minlength=gm._cell_size.size)
+    assert counts.sum() == (labels >= 0).sum()
+    assert (gm._cell_size >= counts).all()
 
 
 def test_labels_pick_the_nearest_swath_pixel(swath_scene):
