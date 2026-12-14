@@ -1,2 +1,0 @@
-pyDMS
-xr_dms

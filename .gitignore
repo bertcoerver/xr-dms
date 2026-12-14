@@ -53,3 +53,5 @@ dist
 pyDMS.egg-info
 uv.lock
 *.token
+# build metadata
+*.egg-info/

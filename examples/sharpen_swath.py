@@ -1,7 +1,7 @@
 """Sharpen a VIIRS thermal swath onto a Sentinel-2 UTM grid.
 
-The real pairing this feature exists for, using the two Zarr stores that
-``lazy-dino``'s ``examples/combine_clms_laads.py`` writes:
+The real pairing this feature exists for, using two Zarr stores written with
+``lazy-dino``:
 
 * **thermal** -- a ``DataTree`` with one node per VIIRS overpass. Each node is a
   375 m brightness-temperature scene in the granule's own scan geometry, carrying
@@ -24,7 +24,7 @@ import xarray as xr
 
 from xr_dms import Sharpener, SwathGridMap
 
-WORKDIR = "/Users/hmcoerver/Local/lazy_dino_tests"
+WORKDIR = os.path.expanduser("~/Local/lazy_dino_tests")
 EXTENT = "30.3_31.0_29.0_29.7"
 PERIOD = "2025-02-01_2025-05-01"
 

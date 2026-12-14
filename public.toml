@@ -1,6 +1,0 @@
-# What of this repo is public: read by pywapor-four/tools/public_build.py, which builds the
-# sdist and wheel for PyPI from these files alone. This file is not on its own list.
-
-[package]
-keep = ["pyproject.toml", "README.md", "LICENSE", "src/xr_dms/**"]
-extras = ["reproject"]
