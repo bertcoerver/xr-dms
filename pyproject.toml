@@ -7,7 +7,7 @@ name = "xr_dms"
 dynamic = ["version"]
 description = "A lazy, chunked implementation of the Data Mining Sharpener"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 authors = [
     {name = "Bert Coerver", email = "b.coerver@mailbox.org"}
 ]
