@@ -1,38 +1,52 @@
 name: Tests
 
 on:
+  push:
+    branches:
+      - '**'
   pull_request:
-    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        # Matches requires-python in pyproject.toml.
-        python-version: ['3.12', '3.13']
-
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        # The lowest one is requires-python in pyproject.toml.
+        python-version: ['3.12', '3.13', '3.14']
+    defaults:
+      run:
+        # A login shell: it activates the conda environment.
+        shell: bash -el {0}
     steps:
-      - uses: actions/checkout@v3
-
-      - name: Set up Conda
-        uses: conda-incubator/setup-miniconda@v2
+      - uses: actions/checkout@v4
         with:
-          miniforge-version: latest 
-          auto-update-conda: true
+          # setuptools-scm reads the version from the tags.
+          fetch-depth: 0
+
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: test
           python-version: ${{ matrix.python-version }}
-          activate-environment: test-env
-          use-mamba: true 
 
-      # pyresample's pip wheel vendors its own libomp via pykdtree, which clashes
-      # with the OpenMP runtime a conda environment already has and aborts the
-      # KD-tree search. Take both from conda-forge so they share one runtime.
-      - name: Install pyresample via Conda
-        run: conda run -n test-env conda install -y -c conda-forge pyresample pykdtree
+      # pyresample's wheel brings an OpenMP runtime of its own, which clashes
+      # with the environment's.
+      - name: Install what comes from conda-forge
+        run: conda install -y -c conda-forge pyresample pykdtree
 
-      - name: Install package dependencies
-        run: conda run -n test-env pip install -e .[test]
+      - name: Install the package
+        run: python -m pip install ".[test]"
 
-      - name: Run tests
-        run: conda run -n test-env pytest -v
+      - name: Run the tests
+        run: python -m pytest tests -ra
