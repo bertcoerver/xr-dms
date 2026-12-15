@@ -29,6 +29,7 @@ dependencies = [
     # install note in the README.
     "pyproj",
     "pyresample",
+    "bottleneck>=1.5.0",  # xarray's ffill and bfill need it; pandas 3 wants 1.5
 ]
 
 [project.optional-dependencies]
