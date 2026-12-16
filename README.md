@@ -80,7 +80,7 @@ a coordinate system. Pass a `SwathGridMap` and the pairing works anyway:
 from xr_dms import Sharpener, SwathGridMap
 
 optical = optical_out.isel(time=k)          # (y, x) on a UTM grid, with spatial_ref
-thermal = thermal_out["A2025077_1036"].ds   # (y, x) scan geometry + 2-D lat/lon
+thermal = thermal_out["A2025077_1036"].dataset   # (y, x) scan geometry + 2-D lat/lon
 
 grid_map = SwathGridMap.from_lonlat(
     thermal["longitude"], thermal["latitude"], fine=optical,

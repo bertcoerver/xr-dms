@@ -79,7 +79,7 @@ def main():
     print(f"thermal {node} ({times[pick]}) <- optical {opt_times[k]} "
           f"(gap {gaps[pick] / np.timedelta64(1, 'h'):.1f} h)")
 
-    thermal = thermal_all[node].ds
+    thermal = thermal_all[node].dataset
     optical = optical_all.isel(time=k, drop=True)
     if WINDOW:
         optical = optical.isel(**WINDOW)
