@@ -87,7 +87,7 @@ def test_lazy_grid_map_equals_the_eager_one(swath_lazy):
 
 def test_lazy_aggregate_matches_eager(swath_lazy):
     features, _, lon, lat = swath_lazy
-    bands = features.to_array(dim="band")
+    bands = features.to_dataarray(dim="band")
     mean_l, std_l = lazy_map(lon, lat, features).aggregate(bands, band_dim="band")
     mean_e, std_e = eager_map(lon, lat, features).aggregate(
         bands.compute(), band_dim="band"

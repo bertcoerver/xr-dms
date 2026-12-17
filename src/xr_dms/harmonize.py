@@ -1,7 +1,7 @@
 """Put high-resolution features that live on different grids onto one grid.
 
 :class:`~xr_dms.Sharpener` requires every feature to share a single ``y``/``x``
-grid: ``_as_features`` puts them through :meth:`xarray.Dataset.to_array` and does
+grid: ``_as_features`` puts them through :meth:`xarray.Dataset.to_dataarray` and does
 no regridding at all. That rules out the common case of Sentinel-2 bands at 10 m,
 20 m and 60 m in one model. :func:`harmonize_features` is the missing pre-step.
 

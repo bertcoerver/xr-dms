@@ -303,7 +303,7 @@ class Sharpener:
         deep in the regressor.
         """
         if isinstance(features, xr.Dataset):
-            da = features.to_array(dim=self.band_dim)
+            da = features.to_dataarray(dim=self.band_dim)
         elif isinstance(features, xr.DataArray):
             da = features
             if self.band_dim not in da.dims:

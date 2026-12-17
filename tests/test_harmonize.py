@@ -34,7 +34,7 @@ def test_harmonized_aggregation_matches_native_aggregation(multires_scene):
     features = harmonize_features(bands)
 
     grid_map = RegularGridMap.from_grids(features, target)
-    mean, std = grid_map.aggregate(features.to_array(dim="band"))
+    mean, std = grid_map.aggregate(features.to_dataarray(dim="band"))
 
     for name, band in bands.items():
         # How many of this band's own pixels a coarse target pixel covers.
@@ -58,7 +58,7 @@ def test_linear_upsampling_breaks_the_exactness_guarantee(multires_scene):
     features = harmonize_features(bands, upsample="linear")
 
     grid_map = RegularGridMap.from_grids(features, target)
-    _, std = grid_map.aggregate(features.to_array(dim="band"))
+    _, std = grid_map.aggregate(features.to_dataarray(dim="band"))
 
     # b60 is upsampled 6x, so it is where smoothing bites hardest.
     _, native_std = _native_aggregate(bands["b60"], factor // 6)

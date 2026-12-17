@@ -315,7 +315,7 @@ def test_linear_upsample_is_a_function_of_its_inputs_under_threads():
     from concurrent.futures import ThreadPoolExecutor
 
     features, _, _, gm = make_swath_scene()
-    like = features.to_array("band").isel(band=0, drop=True).chunk({"y": 32, "x": 32})
+    like = features.to_dataarray("band").isel(band=0, drop=True).chunk({"y": 32, "x": 32})
     n_coarse = int(np.prod(gm.coarse_shape))
     fields = [
         gm._to_coarse_da(np.linspace(0, 1, n_coarse) * scale)
